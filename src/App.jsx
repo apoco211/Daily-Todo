@@ -20,7 +20,10 @@ const SUPABASE_HEADERS = {
 };
 
 const PROXY = "https://todoist-proxy.apoco211.workers.dev";
-const VERSION = "v1.23.0 (Inbox Triage)";
+const VERSION = "v1.24.0";
+
+// 기기 로컬 기준 YYYY-MM-DD (UTC로 계산하면 아침 9시 이전 날짜가 하루 어긋남)
+const localYMD = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
 const HOLIDAYS_2026 = {
   "01-01":"신정","02-16":"설날","02-17":"설날","02-18":"설날",
@@ -87,7 +90,7 @@ function CustomModal({ isOpen, type, message, defaultValue, onConfirm, onCancel 
         )}
         
         <div className="flex justify-end gap-2 mt-5">
-          {type === 'prompt' && (
+          {(type === 'prompt' || type === 'confirm') && (
             <button onClick={onCancel} className="px-4 py-1.5 rounded-lg text-sm bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 font-medium transition-colors">취소</button>
           )}
           <button onClick={() => { if(onConfirm) onConfirm(type === 'prompt' ? inputValue : undefined); }} className="px-4 py-1.5 rounded-lg text-sm bg-blue-600 hover:bg-blue-700 text-white font-medium transition-colors">확인</button>
@@ -116,6 +119,22 @@ function SortableItem({
   
   const hasDesc = !!(task?.description && task.description.trim().length > 0);
 
+  // 출처(triage) 배지 + 마감/지연 표시
+  const labels = Array.isArray(task?.labels) ? task.labels : [];
+  const isTriage = labels.some(l => String(l).toLowerCase() === "triage");
+  const descFirstLine = hasDesc ? (task.description.split("\n").map(s => s.trim()).filter(Boolean)[0] || "") : "";
+  const dueInfo = (() => {
+    const raw = task?.due?.date || task?.due?.datetime || "";
+    if (!raw) return null;
+    const d = String(raw).slice(0, 10);
+    const today = localYMD();
+    if (d < today) return { text: `⚠ 지남 ${d.slice(5).replace("-", "/")}`, cls: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300" };
+    if (d === today) return { text: "오늘", cls: "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300" };
+    const tm = new Date(); tm.setDate(tm.getDate() + 1);
+    if (d === localYMD(tm)) return { text: "내일", cls: "bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300" };
+    return { text: d.slice(5).replace("-", "/"), cls: "bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300" };
+  })();
+
   return (
     <div ref={setNodeRef} style={style} className={card}>
       {isCandidate && <span className="absolute -top-1 -right-1 text-[7px] bg-amber-400 text-amber-900 px-1 py-0 rounded-full font-bold z-20">다음 후보</span>}
@@ -133,6 +152,15 @@ function SortableItem({
             <div className="text-[11px] leading-[1.15] text-gray-900 dark:text-white truncate font-medium flex-1">{task?.content}</div>
             {hasDesc && <span className="text-[8px] text-gray-400 shrink-0">📝</span>}
           </div>
+          {(isTriage || dueInfo) && (
+            <div className="flex flex-wrap items-center gap-1 mt-0.5 leading-none">
+              {isTriage && <span className="text-[7px] bg-orange-500 text-white px-1 py-[1px] rounded font-bold leading-none">triage</span>}
+              {dueInfo && <span className={`text-[7px] px-1 py-[1px] rounded font-bold leading-none ${dueInfo.cls}`}>{dueInfo.text}</span>}
+            </div>
+          )}
+          {isTriage && hasDesc && !descExpanded && descFirstLine && (
+            <div className="text-[8px] text-gray-500 dark:text-gray-400 truncate leading-tight mt-0.5">{descFirstLine}</div>
+          )}
           {hasChildren && !isTop && !isFocus && !expanded && <div className="text-[8px] text-gray-500 dark:text-gray-400 leading-none">{(childrenList || []).length}개 하위</div>}
         </div>
 
@@ -232,194 +260,251 @@ function FocusDrop({ children, isOver }) {
 
 
 // ==========================================
-// [NEW v1.23.0] 수집함 Inbox - Gmail x2 / Kakao paste / YouTube liked
-// 원칙: (1) 후보 단계에서는 Todoist에 절대 전송하지 않음. 사용자가 최종 선택한 것만 Todoist+오늘 풀에 백업
-// (2) Gmail/YouTube 토큰은 localStorage에만 저장, 원문은 임시 저장만. 확정된 할일/요약만 Supabase/Todoist로 이동
-// (3) Gmail 로그인은 브라우저 구글 세션에 의존하지 않고, 프록시 경유 OAuth 토큰 분리 저장 + select_account
-// (4) 삭제는 즉시 완전삭제가 아니라 Gmail 휴지통 이동 + 확인창 1회
-// 프록시 기대 엔드포인트(Cloudflare Worker에 추가 필요):
-//  GET  {PROXY}/gmail/auth-url?slot=1|2  -> {url}  (scope: gmail.readonly gmail.modify, youtube.readonly, prompt=consent&select_account)
-//  POST {PROXY}/gmail/exchange {code,slot} -> {access_token,refresh_token,email,expires_in}
-//  GET  {PROXY}/gmail/list?slot=..&q=..&max=50 -> {messages:[{id,from,subject,snippet,body,date,hasAttachment}]}
-///  POST {PROXY}/gmail/trash {slot,ids[]} -> {ok}
-//  GET  {PROXY}/youtube/liked?slot=.. -> {videos:[{id,title,channel,url,duration}]}
-///  POST {PROXY}/ai/classify {items:[{source,text}]} -> {results:[{category,taskTitle,taskDesc,deadline,priority,translatedTitle,translatedSummary,isImportantAlert,reason}]}
-// category: trash | task | info | doc | later
-const INBOX_LS_TOKENS="inbox_gmail_tokens_v1";
-const INBOX_LS_YT="inbox_youtube_token_v1";
-const INBOX_LS_ITEMS="inbox_items_v1";
-const INBOX_LS_ARCHIVE="inbox_archive_v1";
-const inboxLoad=(k,d)=>{try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}catch{return d}};
-const inboxSave=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
-const isMostlyEnglish=(s)=>{const en=(s||"").match(/[A-Za-z]/g)||[];const ko=(s||"").match(/[가-힣]/g)||[];return en.length>10&&en.length>ko.length*2;};
-const extractDeadline=(s)=>{if(!s) return "";const m1=s.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);if(m1) return `${m1[1]}-${String(m1[2]).padStart(2,"0")}-${String(m1[3]).padStart(2,"0")}`;const m2=s.match(/(\d{1,2})월\s*(\d{1,2})일/);if(m2) return `2026-${String(m2[1]).padStart(2,"0")}-${String(m2[2]).padStart(2,"0")}`;const m3=s.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2})/i);if(m3){const mon={jan:"01",feb:"02",mar:"03",apr:"04",may:"05",jun:"06",jul:"07",aug:"08",sep:"09",oct:"10",nov:"11",dec:"12"}[m3[1].toLowerCase().slice(0,3)];return `2026-${mon}-${String(m3[2]).padStart(2,"0")}`;}if(/내일/.test(s)) return "내일";if(/모레/.test(s)) return "모레";return "";};
-const localClassify=(source,text)=>{
-  const lower=(text||"").toLowerCase();
-  const urgent=/suspend|verify|payment failed|expire|security alert|정지|인증|결제 실패|만료|보안|verify|expired|action required/.test(text||"");
-  const deadline=extractDeadline(text||"");
-  if(/광고|unsubscribe|프로모션|세일|할인|newsletter|promotion/.test(text||"")) return {category:"trash",taskTitle:"",taskDesc:"",deadline:"",priority:"low",translatedTitle:"",translatedSummary:"",isImportantAlert:false,reason:"광고/프로모션 패턴"};
-  if(urgent||deadline||/까지|by |해야|해주세요|확인/.test(text||"")) return {category:"task",taskTitle:(text||"").split("\n")[0].slice(0,60),taskDesc:(text||"").slice(0,300),deadline,priority:urgent?"high":"normal",translatedTitle:"",translatedSummary:"",isImportantAlert:urgent,reason:urgent?"중요 알림 키워드 감지":"마감/요청 표현 감지"};
-  if(source==="youtube") return {category:"task",taskTitle:(text||"").slice(0,80),taskDesc:text||"",deadline:"",priority:"normal",translatedTitle:"",translatedSummary:"",isImportantAlert:false,reason:"시청할 영상 후보"};
-  return {category:"later",taskTitle:"",taskDesc:(text||"").slice(0,300),deadline:"",priority:"normal",translatedTitle:"",translatedSummary:"",isImportantAlert:false,reason:"수동 검토 필요"};
+// [v1.24.0] 수집함 — 붙여넣기 → 로컬 분류 → 최종 선택만 Todoist
+// 원칙: (1) 후보 단계에서는 Todoist로 보내지 않음. 사용자가 체크한 것만 전송
+// (2) 원문·후보는 이 기기 localStorage에만 저장
+// (3) 분류는 로컬 규칙(localClassify)만 사용. Gmail·유튜브·AI 분류 호출은 워커에
+//     엔드포인트가 없어(404) 제거했고, 자료 수집은 triage-forge 저장고가 담당한다.
+const INBOX_LS_ITEMS = "inbox_items_v1";
+const INBOX_LS_ARCHIVE = "inbox_archive_v1";
+const inboxLoad = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const inboxSave = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+
+const extractDeadline = (s) => {
+  if (!s) return "";
+  const year = new Date().getFullYear();
+  const m1 = s.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (m1) return `${m1[1]}-${String(m1[2]).padStart(2, "0")}-${String(m1[3]).padStart(2, "0")}`;
+  const m2 = s.match(/(\d{1,2})월\s*(\d{1,2})일/);
+  if (m2) return `${year}-${String(m2[1]).padStart(2, "0")}-${String(m2[2]).padStart(2, "0")}`;
+  const m3 = s.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2})/i);
+  if (m3) {
+    const mon = { jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06", jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12" }[m3[1].toLowerCase().slice(0, 3)];
+    return `${year}-${mon}-${String(m3[2]).padStart(2, "0")}`;
+  }
+  if (/모레/.test(s)) return "모레";
+  if (/내일/.test(s)) return "내일";
+  return "";
 };
-function InboxTab({onToast}){
-  const [gmailTokens,setGmailTokens]=useState(()=>inboxLoad(INBOX_LS_TOKENS,{}));
-  const [ytToken,setYtToken]=useState(()=>localStorage.getItem(INBOX_LS_YT)||"");
-  const [activeSlot,setActiveSlot]=useState("1");
-  const [sourceFilter,setSourceFilter]=useState("all");
-  const [catFilter,setCatFilter]=useState("all");
-  const [items,setItems]=useState(()=>inboxLoad(INBOX_LS_ITEMS,[]));
-  const [archive,setArchive]=useState(()=>inboxLoad(INBOX_LS_ARCHIVE,[]));
-  const [selected,setSelected]=useState(new Set());
-  const [expandedId,setExpandedId]=useState(null);
-  const [pasteText,setPasteText]=useState("");
-  const [pasteSource,setPasteSource]=useState("kakao");
-  const [loading,setLoading]=useState(false);
-  const [confirmTrash,setConfirmTrash]=useState(false);
-  const [gmailQuery,setGmailQuery]=useState("");
-  useEffect(()=>inboxSave(INBOX_LS_ITEMS,items),[items]);
-  useEffect(()=>inboxSave(INBOX_LS_ARCHIVE,archive),[archive]);
-  const todoistToken=()=>localStorage.getItem("todoist_token")||"";
-  const toast=(m)=>{if(onToast) onToast(m); else alert(m);};
-  const aiClassify=async(list)=>{
-    try{
-      const res=await fetch(`${PROXY}/ai/classify`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({items:list.map(x=>({source:x.source,text:x.rawText||x.title||""}))})});
-      if(!res.ok) throw new Error("proxy ai fail");
-      const d=await res.json(); return d.results||[];
-    }catch{ return list.map(x=>localClassify(x.source,x.rawText||x.title||"")); }
+
+const localClassify = (source, text) => {
+  const body = text || "";
+  const deadline = extractDeadline(body);
+  const urgent = /suspend|verify|payment failed|expire|security alert|정지|인증|결제 실패|만료|보안|expired|action required/i.test(body);
+  if (/광고|unsubscribe|프로모션|세일|할인|newsletter|promotion/i.test(body)) {
+    return { category: "trash", taskTitle: "", taskDesc: "", deadline: "", priority: "low", reason: "광고/프로모션 패턴" };
+  }
+  if (source === "youtube" && !deadline) {
+    return { category: "task", taskTitle: body.slice(0, 80), taskDesc: body, deadline: "", priority: "normal", reason: "시청할 영상 후보" };
+  }
+  if (urgent || deadline || /까지|해야|해주세요|확인/.test(body)) {
+    return {
+      category: "task",
+      taskTitle: body.split("\n")[0].slice(0, 60),
+      taskDesc: body.slice(0, 300),
+      deadline,
+      priority: urgent ? "high" : "normal",
+      reason: urgent ? "중요 알림 키워드 감지" : "마감/요청 표현 감지"
+    };
+  }
+  return { category: "later", taskTitle: "", taskDesc: body.slice(0, 300), deadline: "", priority: "normal", reason: "수동 검토 필요" };
+};
+
+const INBOX_CATS = [["trash", "🗑️ 버릴 것"], ["task", "✅ 할 일"], ["info", "📚 정보"], ["doc", "📄 문서"], ["later", "⏳ 나중에"]];
+const catLabel = (c) => (INBOX_CATS.find(x => x[0] === c) || [])[1] || "";
+
+function InboxTab({ onToast, onSent }) {
+  const [sourceFilter, setSourceFilter] = useState("all");
+  const [catFilter, setCatFilter] = useState("all");
+  const [items, setItems] = useState(() => inboxLoad(INBOX_LS_ITEMS, []));
+  const [archive, setArchive] = useState(() => inboxLoad(INBOX_LS_ARCHIVE, []));
+  const [selected, setSelected] = useState(new Set());
+  const [expandedId, setExpandedId] = useState(null);
+  const [pasteText, setPasteText] = useState("");
+  const [pasteSource, setPasteSource] = useState("kakao");
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => inboxSave(INBOX_LS_ITEMS, items), [items]);
+  useEffect(() => inboxSave(INBOX_LS_ARCHIVE, archive), [archive]);
+
+  const toast = (m) => { if (onToast) onToast(m); else alert(m); };
+
+  const addItems = (rawList) => {
+    const base = rawList.map((r, i) => {
+      const rawText = r.rawText || `${r.title || ""}\n${r.body || ""}`;
+      return {
+        id: `inbox_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+        source: r.source || "email",
+        slot: "",
+        title: r.title || "",
+        from: r.from || "",
+        date: r.date || "",
+        snippet: r.snippet || "",
+        body: r.body || "",
+        rawText,
+        url: r.url || "",
+        gmailId: "",
+        category: "later",
+        taskTitle: "",
+        taskDesc: "",
+        deadline: "",
+        priority: "normal",
+        reason: "",
+        status: "candidate",
+        createdAt: new Date().toISOString()
+      };
+    });
+    const merged = base.map(b => {
+      const c = localClassify(b.source, b.rawText || b.title || "");
+      return { ...b, ...c, isImportantAlert: c.priority === "high" };
+    });
+    setItems(p => [...merged, ...p]);
+    toast(`후보 ${merged.length}개를 만들었어요. 체크한 것만 할 일로 보내요.`);
   };
-  const addItems=async(rawList)=>{
-    setLoading(true);
-    const base=rawList.map((r,i)=>({id:`inbox_${Date.now()}_${i}_${Math.random().toString(36).slice(2,7)}`,source:r.source,slot:r.slot||"",title:r.title||"",from:r.from||"",date:r.date||"",snippet:r.snippet||"",body:r.body||"",rawText:r.rawText||`${r.title||""}\n${r.body||""}`,url:r.url||"",gmailId:r.gmailId||"",category:"later",taskTitle:"",taskDesc:"",deadline:"",priority:"normal",translatedTitle:"",translatedSummary:"",isImportantAlert:false,reason:"",status:"candidate",createdAt:new Date().toISOString()}));
-    const results=await aiClassify(base);
-    const merged=base.map((b,i)=>({...b,...(results[i]||{}),english:isMostlyEnglish(b.rawText)}));
-    setItems(p=>[...merged,...p]); setLoading(false); toast(`수집함 후보 ${merged.length}개 추가됨. 최종 선택한 것만 할 일로 이동돼요.`);
-  };
-  const connectGmail=async(slot)=>{
-    try{ const r=await fetch(`${PROXY}/gmail/auth-url?slot=${slot}`); const d=await r.json(); if(d.url) window.open(d.url,"_blank","width=520,height=640"); else toast("프록시에 /gmail/auth-url 를 먼저 추가해 주세요. (Worker 배포 필요)"); }catch{ toast("Gmail 연결: 프록시 /gmail/auth-url 확인 필요"); }
-  };
-  const disconnectGmail=(slot)=>{ const n={...gmailTokens}; delete n[slot]; setGmailTokens(n); inboxSave(INBOX_LS_TOKENS,n); };
-  const fetchGmail=async()=>{
-    const tok=gmailTokens[activeSlot]; if(!tok){ toast(`계정${activeSlot}을 먼저 연결해 주세요.`); return; }
-    setLoading(true);
-    try{
-      const r=await fetch(`${PROXY}/gmail/list?slot=${activeSlot}&max=50&q=${encodeURIComponent(gmailQuery||"")}`,{headers:{Authorization:`Bearer ${tok.access_token||tok.token||""}`}});
-      if(!r.ok) throw new Error("gmail list fail");
-      const d=await r.json(); const msgs=d.messages||[];
-      await addItems(msgs.map(m=>({source:"gmail",slot:activeSlot,title:m.subject||"(제목 없음)",from:m.from||"",date:m.date||"",snippet:m.snippet||"",body:m.body||"",rawText:`${m.subject||""}\n${m.from||""}\n${m.body||m.snippet||""}`,gmailId:m.id})));
-    }catch{ toast("Gmail 목록을 가져오지 못했어요. 프록시 /gmail/list 와 토큰을 확인해 주세요."); }
-    setLoading(false);
-  };
-  const fetchYoutube=async()=>{
-    setLoading(true);
-    try{
-      const r=await fetch(`${PROXY}/youtube/liked`,{headers: ytToken?{Authorization:`Bearer ${ytToken}`}:{}});
-      if(!r.ok) throw new Error("yt fail");
-      const d=await r.json(); const vs=d.videos||[];
-      await addItems(vs.map(v=>({source:"youtube",title:v.title,from:v.channel||"",date:"",snippet:v.title,body:`${v.title}\n${v.channel||""}\n${v.url||""}`,rawText:`${v.title}\n${v.channel||""}`,url:v.url||`https://youtube.com/watch?v=${v.id}`})));
-      toast("유튜브 좋아요 목록을 후보로 가져왔어요. 원하는 것만 선택해 주세요.");
-    }catch{ toast("유튜브 좋아요를 가져오지 못했어요. 프록시 /youtube/liked 확인 또는 아래 링크 붙여넣기 백업을 이용해 주세요."); }
-    setLoading(false);
-  };
-  const handlePaste=async()=>{
-    if(!pasteText.trim()){ toast("붙여넣을 내용을 입력해 주세요."); return; }
-    if(pasteSource==="youtube"){
-      const lines=pasteText.split("\n").map(s=>s.trim()).filter(Boolean);
-      await addItems(lines.map(l=>({source:"youtube",title:l,body:l,rawText:l,url:l.startsWith("http")?l:""})));
-    } else if(pasteSource==="kakao"){
-      const chunks=pasteText.split(/\n\s*\n/).filter(Boolean);
-      await addItems(chunks.map(c=>({source:"kakao",title:c.split("\n")[0].slice(0,60),body:c,rawText:c})));
+
+  const handlePaste = () => {
+    if (!pasteText.trim()) { toast("붙여넣을 내용을 입력해 주세요."); return; }
+    if (pasteSource === "youtube") {
+      const lines = pasteText.split("\n").map(s => s.trim()).filter(Boolean);
+      addItems(lines.map(l => ({ source: "youtube", title: l, body: l, rawText: l, url: l.startsWith("http") ? l : "" })));
+    } else if (pasteSource === "kakao") {
+      const chunks = pasteText.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+      addItems(chunks.map(c => ({ source: "kakao", title: c.split("\n")[0].slice(0, 60), body: c, rawText: c })));
     } else {
-      await addItems([{source:"email",title:pasteText.split("\n")[0].slice(0,80),body:pasteText,rawText:pasteText}]);
+      addItems([{ source: "email", title: pasteText.split("\n")[0].slice(0, 80), body: pasteText, rawText: pasteText }]);
     }
     setPasteText("");
   };
-  const filtered=items.filter(x=>(sourceFilter==="all"||x.source===sourceFilter)&&(catFilter==="all"||x.category===catFilter)&&(catFilter!=="important"||x.isImportantAlert));
-  const toggleSel=(id)=>setSelected(s=>{const n=new Set(s); n.has(id)?n.delete(id):n.add(id); return n;});
-  const setCategory=(id,cat)=>setItems(p=>p.map(x=>x.id===id?{...x,category:cat}:x));
-  const confirmToTasks=async()=>{
-    const chosen=items.filter(x=>selected.has(x.id)&&x.category==="task");
-    if(!chosen.length){ toast("할 일로 보낼 후보를 먼저 선택해 주세요. (카테고리가 '할 일'인 것만 이동돼요)"); return; }
-    const tok=todoistToken(); if(!tok){ toast("Todoist 토큰이 없어요. 기존 설정에서 Todoist 토큰을 먼저 연결해 주세요."); return; }
-    setLoading(true); let ok=0;
-    for(const c of chosen){
-      const content=c.taskTitle||c.title;
-      const desc=`[수집함 ${c.source}] ${c.translatedSummary||c.taskDesc||c.snippet||""}\n원문: ${(c.rawText||"").slice(0,500)}\n${c.url?`링크: ${c.url}`:""}\n${c.deadline?`마감: ${c.deadline}`:""}`;
-      try{ const r=await fetch(`${PROXY}/api/v1/tasks`,{method:"POST",headers:{"Content-Type":"application/json",Authorization:`Bearer ${tok}`},body:JSON.stringify({content,description:desc,priority:c.priority==="high"?4:1, due_string:c.deadline&&c.deadline!=="내일"&&c.deadline!=="모레"?c.deadline:undefined})}); if(r.ok) ok++; }catch{}
+
+  const filtered = items.filter(x => {
+    if (sourceFilter !== "all" && x.source !== sourceFilter) return false;
+    if (catFilter === "important") return !!x.isImportantAlert;
+    if (catFilter !== "all" && x.category !== catFilter) return false;
+    return true;
+  });
+  const toggleSel = (id) => setSelected(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const setCategory = (id, cat) => setItems(p => p.map(x => x.id === id ? { ...x, category: cat } : x));
+
+  const confirmToTasks = async () => {
+    const chosen = items.filter(x => selected.has(x.id) && x.category === "task");
+    if (!chosen.length) { toast("할 일로 보낼 후보를 먼저 선택해 주세요. (카테고리가 '할 일'인 것만 이동돼요)"); return; }
+    const tok = localStorage.getItem("todoist_token") || "";
+    if (!tok) { toast("Todoist 토큰이 없어요. ⚙️ 설정에서 토큰을 먼저 연결해 주세요."); return; }
+    setLoading(true);
+    const sent = [], failed = [];
+    for (const c of chosen) {
+      const content = c.taskTitle || c.title || "(제목 없음)";
+      const desc = [
+        `[수집함 ${c.source}] ${c.taskDesc || c.snippet || ""}`,
+        `원문: ${(c.rawText || "").slice(0, 500)}`,
+        c.url ? `링크: ${c.url}` : "",
+        c.deadline ? `마감: ${c.deadline}` : ""
+      ].filter(Boolean).join("\n");
+      const due = (/^\d{4}-\d{2}-\d{2}$/.test(c.deadline || "") || c.deadline === "내일" || c.deadline === "모레") ? c.deadline : "today";
+      try {
+        const r = await fetch(`${PROXY}/api/v1/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ content, description: desc, priority: c.priority === "high" ? 4 : 1, due_string: due, due_lang: "ko" })
+        });
+        if (r.ok) sent.push(c); else failed.push(content);
+      } catch { failed.push(content); }
     }
-    setArchive(p=>[...chosen.map(c=>({...c,status:"sent_to_todoist"})),...p]);
-    setItems(p=>p.filter(x=>!selected.has(x.id)||x.category!=="task"));
-    setSelected(new Set()); setLoading(false); toast(`최종 선택 ${ok}개를 오늘 풀 + Todoist로 보냈어요.`);
+    setArchive(p => [...sent.map(c => ({ ...c, status: "sent_to_todoist" })), ...p]);
+    const removed = new Set(sent.map(c => c.id));
+    setItems(p => p.filter(x => !removed.has(x.id)));
+    setSelected(s => { const n = new Set(s); removed.forEach(id => n.delete(id)); return n; });
+    setLoading(false);
+    const parts = [];
+    if (sent.length) parts.push(`${sent.length}개를 Todoist로 보냈어요 (마감 오늘 → 오늘 풀에 나타나요).`);
+    if (failed.length) parts.push(`${failed.length}개는 보내지 못했어요: ${failed.join(", ").slice(0, 80)}`);
+    toast(parts.join("\n"));
+    if (sent.length && onSent) onSent();
   };
-  const trashSelected=async()=>{
-    const chosen=items.filter(x=>selected.has(x.id));
-    const gmailChosen=chosen.filter(x=>x.source==="gmail"&&x.gmailId);
-    if(!chosen.length){ toast("삭제할 메일을 먼저 선택해 주세요."); return; }
-    if(!confirmTrash){ setConfirmTrash(true); toast("한 번 더 누르면 휴지통으로 이동해요. (완전삭제 아님, 30일 내 복구 가능)"); return; }
-    setConfirmTrash(false); setLoading(true);
-    try{ if(gmailChosen.length){ const slot=gmailChosen[0].slot||activeSlot; await fetch(`${PROXY}/gmail/trash`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({slot,ids:gmailChosen.map(x=>x.gmailId)})}); } }catch{}
-    setArchive(p=>[...chosen.map(c=>({...c,status:"trashed"})),...p]);
-    setItems(p=>p.filter(x=>!selected.has(x.id))); setSelected(new Set()); setLoading(false); toast(`선택 ${chosen.length}개를 휴지통으로 이동했어요.`);
+
+  const removeSelected = () => {
+    const chosen = items.filter(x => selected.has(x.id));
+    if (!chosen.length) { toast("지울 후보를 먼저 선택해 주세요."); return; }
+    setItems(p => p.filter(x => !selected.has(x.id)));
+    setSelected(new Set());
+    toast(`${chosen.length}개 후보를 이 기기에서 지웠어요. (Todoist와는 무관해요)`);
   };
-  const catLabel=(c)=>c==="trash"?"🗑️ 버릴 것":c==="task"?"✅ 할 일":c==="info"?"📚 정보":c==="doc"?"📄 문서":c==="later"?"⏳ 나중에":"";
+
   return (
     <div className="flex-1 overflow-auto p-2 flex flex-col gap-2 bg-gray-50 dark:bg-gray-950">
       <div className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2 text-[11px]">
-        <div className="font-bold">📥 수집함 — 가져오기 → 검토 → 최종 선택만 할 일로</div>
-        <div className="text-gray-500 dark:text-gray-400 text-[10px] mt-0.5">후보 단계에서는 Todoist에 안 보내요. 내가 체크한 것만 최종 할 일 + Todoist 백업돼요. 삭제는 휴지통 이동만 해요.</div>
-        <div className="flex flex-wrap gap-1 mt-2">
-          <button onClick={()=>setActiveSlot("1")} className={`px-2 py-1 rounded text-[10px] ${activeSlot==="1"?"bg-blue-600 text-white":"bg-gray-100 dark:bg-gray-700"}`}>📧 계정1 {gmailTokens["1"]?`· ${gmailTokens["1"].email||"연결됨"}`:"· 미연결"}</button>
-          <button onClick={()=>setActiveSlot("2")} className={`px-2 py-1 rounded text-[10px] ${activeSlot==="2"?"bg-blue-600 text-white":"bg-gray-100 dark:bg-gray-700"}`}>📧 계정2 {gmailTokens["2"]?`· ${gmailTokens["2"].email||"연결됨"}`:"· 미연결"}</button>
-          <button onClick={()=>connectGmail(activeSlot)} className="px-2 py-1 rounded text-[10px] bg-green-600 text-white">Gmail 연결 (별도 OAuth)</button>
-          {gmailTokens[activeSlot]&&<button onClick={()=>disconnectGmail(activeSlot)} className="px-2 py-1 rounded text-[10px] bg-gray-200 dark:bg-gray-600">연결 해제</button>}
-        </div>
-        <div className="flex gap-1 mt-1">
-          <input value={gmailQuery} onChange={e=>setGmailQuery(e.target.value)} placeholder="Gmail 검색어 (예: 계정 / 결제 / verify)" className="flex-1 border rounded px-2 py-1 text-[11px] dark:bg-gray-900 dark:border-gray-600 outline-none"/>
-          <button onClick={fetchGmail} disabled={loading} className="px-2 py-1 rounded text-[10px] bg-blue-600 text-white">{loading?"불러오는 중…":"Gmail 불러오기"}</button>
-        </div>
-        <div className="flex gap-1 mt-1">
-          <button onClick={fetchYoutube} disabled={loading} className="px-2 py-1 rounded text-[10px] bg-red-600 text-white">▶ 유튜브 좋아요 목록 가져오기</button>
-          <span className="text-[10px] text-gray-500 self-center">안 되면 아래 붙여넣기 백업 사용</span>
-        </div>
+        <div className="font-bold">📥 받은 일 정리함</div>
+        <div className="text-gray-500 dark:text-gray-400 text-[10px] mt-0.5">카톡·메일을 붙여넣으면 할 일 후보만 뽑아요. 체크한 것만 Todoist로 보내고, 마감은 오늘로 넣어서 바로 「오늘 풀」에 떠요.</div>
+        <div className="text-gray-400 dark:text-gray-500 text-[10px] mt-1">유튜브·아이디어 자료 수집은 triage-forge 저장고에서 해요. 분류는 이 기기 규칙으로만 돌아가고 원문은 밖으로 나가지 않아요.</div>
       </div>
+
       <div className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2">
         <div className="flex gap-1 text-[10px]">
-          <select value={pasteSource} onChange={e=>setPasteSource(e.target.value)} className="border rounded px-1 py-1 dark:bg-gray-900 dark:border-gray-600"><option value="kakao">💬 카톡 붙여넣기</option><option value="email">📧 이메일 붙여넣기</option><option value="youtube">▶ 유튜브 링크 붙여넣기</option></select>
-          <button onClick={handlePaste} className="px-2 py-1 rounded bg-purple-600 text-white">AI 분류하기</button>
+          <select value={pasteSource} onChange={e => setPasteSource(e.target.value)} className="border rounded px-1 py-1 dark:bg-gray-900 dark:border-gray-600">
+            <option value="kakao">💬 카톡 붙여넣기</option>
+            <option value="email">📧 이메일 붙여넣기</option>
+            <option value="youtube">▶ 유튜브 링크 붙여넣기</option>
+          </select>
+          <button onClick={handlePaste} className="px-2 py-1 rounded bg-purple-600 text-white">할 일 후보 만들기</button>
         </div>
-        <textarea value={pasteText} onChange={e=>setPasteText(e.target.value)} placeholder={pasteSource==="kakao"?"카톡에서 필요한 부분만 복사해서 붙여넣으세요. AI가 할 일만 추출해요.":pasteSource==="youtube"?"유튜브 링크를 줄마다 하나씩 붙여넣으세요.": "이메일 본문을 붙여넣으세요. 영문이면 한국어 번역 + 마감일을 추출해요."} className="w-full mt-1 border rounded p-2 text-[11px] h-20 resize-none dark:bg-gray-900 dark:border-gray-600 outline-none"/>
-        <div className="text-[10px] text-gray-500">원문은 이 기기에만 임시 저장돼요. 확정된 할 일/요약만 Todoist/Supabase로 이동해요.</div>
+        <textarea value={pasteText} onChange={e => setPasteText(e.target.value)} placeholder={pasteSource === "kakao" ? "카톡에서 필요한 부분만 복사해서 붙여넣으세요. (빈 줄로 대화가 구분돼요)" : pasteSource === "youtube" ? "유튜브 링크를 줄마다 하나씩 붙여넣으세요." : "메일 본문을 붙여넣으세요. 마감일 표현을 찾아 후보로 만들어요."} className="w-full mt-1 border rounded p-2 text-[11px] h-20 resize-none dark:bg-gray-900 dark:border-gray-600 outline-none" />
+        <div className="text-[10px] text-gray-500">원문은 이 기기에만 임시 저장돼요.</div>
       </div>
+
       <div className="flex flex-wrap gap-1 text-[10px]">
-        {[["all","전체"],["gmail","Gmail"],["kakao","카톡"],["youtube","유튜브"],["email","이메일"]].map(([v,l])=>(<button key={v} onClick={()=>setSourceFilter(v)} className={`px-2 py-1 rounded ${sourceFilter===v?"bg-black text-white dark:bg-white dark:text-black":"bg-white dark:bg-gray-800 border dark:border-gray-700"}`}>{l}</button>))}
-        <button onClick={()=>setCatFilter("important")} className={`px-2 py-1 rounded ${catFilter==="important"?"bg-red-600 text-white":"bg-white dark:bg-gray-800 border dark:border-gray-700"}`}>🚨 중요 알림만</button>
-        <select value={catFilter} onChange={e=>setCatFilter(e.target.value)} className="border rounded px-1 py-1 dark:bg-gray-900"><option value="all">카테고리 전체</option><option value="trash">🗑️ 버릴 것</option><option value="task">✅ 할 일</option><option value="info">📚 정보</option><option value="doc">📄 문서</option><option value="later">⏳ 나중에</option></select>
+        {[["all", "전체"], ["kakao", "카톡"], ["email", "이메일"], ["youtube", "유튜브"]].map(([v, l]) => (
+          <button key={v} onClick={() => setSourceFilter(v)} className={`px-2 py-1 rounded ${sourceFilter === v ? "bg-black text-white dark:bg-white dark:text-black" : "bg-white dark:bg-gray-800 border dark:border-gray-700"}`}>{l}</button>
+        ))}
+        <button onClick={() => setCatFilter("important")} className={`px-2 py-1 rounded ${catFilter === "important" ? "bg-red-600 text-white" : "bg-white dark:bg-gray-800 border dark:border-gray-700"}`}>🚨 중요 알림만</button>
+        <select value={catFilter} onChange={e => setCatFilter(e.target.value)} className="border rounded px-1 py-1 dark:bg-gray-900">
+          <option value="all">카테고리 전체</option>
+          <option value="important">🚨 중요 알림만</option>
+          {INBOX_CATS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
       </div>
+
       <div className="flex gap-1">
-        <button onClick={confirmToTasks} disabled={loading} className="flex-1 py-2 rounded bg-blue-600 text-white text-[11px] font-bold">✅ 선택한 할 일 최종 확정 → 오늘 풀 + Todoist ({items.filter(x=>selected.has(x.id)&&x.category==="task").length})</button>
-        <button onClick={trashSelected} disabled={loading} className="px-3 py-2 rounded bg-gray-200 dark:bg-gray-700 text-[11px] font-bold">{confirmTrash?"⚠️ 한 번 더 누르면 휴지통 이동":"🗑️ 선택 휴지통으로"}</button>
+        <button onClick={confirmToTasks} disabled={loading} className="flex-1 py-2 rounded bg-blue-600 text-white text-[11px] font-bold">{loading ? "보내는 중…" : `✅ 선택한 할 일 → Todoist (${items.filter(x => selected.has(x.id) && x.category === "task").length})`}</button>
+        <button onClick={removeSelected} disabled={loading} className="px-3 py-2 rounded bg-gray-200 dark:bg-gray-700 text-[11px] font-bold">🗑️ 선택 후보 지우기</button>
       </div>
-      <div className="text-[10px] text-gray-500">후보 {filtered.length}개 · 선택 {selected.size}개 · AI 추천은 참고용이에요. 최종 결정은 직접 체크해 주세요.</div>
-      {filtered.map(it=>(
+
+      <div className="text-[10px] text-gray-500">후보 {filtered.length}개 · 선택 {selected.size}개 · 분류는 참고용이에요. 최종 결정은 직접 체크해 주세요.</div>
+
+      {filtered.map(it => (
         <div key={it.id} className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2">
           <div className="flex gap-1 items-start">
-            <input type="checkbox" checked={selected.has(it.id)} onChange={()=>toggleSel(it.id)} className="mt-1"/>
+            <input type="checkbox" checked={selected.has(it.id)} onChange={() => toggleSel(it.id)} className="mt-1" />
             <div className="flex-1 min-w-0">
-              <div className="flex flex-wrap gap-1 items-center text-[10px]"><span>{it.source==="gmail"?"📧":it.source==="kakao"?"💬":it.source==="youtube"?"▶":"📧"} {it.source} {it.slot?`· 계정${it.slot}`:""}</span>{it.english&&<span className="bg-yellow-100 px-1 rounded">EN → KO 번역</span>}{it.isImportantAlert&&<span className="bg-red-100 text-red-700 px-1 rounded font-bold">🚨 중요 · 마감 확인</span>}{it.deadline&&<span className="bg-blue-100 px-1 rounded">마감: {it.deadline}</span>}</div>
-              <div className="font-bold text-[12px] mt-0.5 break-words">{it.translatedTitle||it.taskTitle||it.title}</div>
-              {it.translatedSummary&&<div className="text-[11px] text-gray-700 dark:text-gray-300">번역 요약: {it.translatedSummary}</div>}
-              <div className="text-[11px] text-gray-500 break-words">{it.from?`${it.from} · `:""}{it.date||""} · {it.snippet||""}</div>
-              {it.reason&&<div className="text-[10px] text-gray-400">AI 근거: {it.reason}</div>}
-              <button onClick={()=>setExpandedId(expandedId===it.id?null:it.id)} className="text-[10px] text-blue-600 mt-1">{expandedId===it.id?"본문 접기 ▲":"본문 미리보기 보기 ▼"}</button>
-              {expandedId===it.id&&<div className="mt-1 p-2 bg-gray-50 dark:bg-gray-900 rounded text-[11px] whitespace-pre-wrap break-words max-h-48 overflow-auto">{it.body||it.rawText}</div>}
-              {it.url&&<a href={it.url} target="_blank" rel="noreferrer" className="text-[10px] text-blue-600 underline block mt-1">원본 링크 열기</a>}
+              <div className="flex flex-wrap gap-1 items-center text-[10px]">
+                <span>{it.source === "kakao" ? "💬" : it.source === "youtube" ? "▶" : "📧"} {it.source}</span>
+                {it.isImportantAlert && <span className="bg-red-100 text-red-700 px-1 rounded font-bold">🚨 중요 · 마감 확인</span>}
+                {it.deadline && <span className="bg-blue-100 text-blue-700 px-1 rounded">마감: {it.deadline}</span>}
+              </div>
+              <div className="font-bold text-[12px] mt-0.5 break-words">{it.taskTitle || it.title || "(제목 없음)"}</div>
+              {(it.from || it.date || it.snippet) && <div className="text-[11px] text-gray-500 break-words">{[it.from, it.date, it.snippet].filter(Boolean).join(" · ")}</div>}
+              {it.reason && <div className="text-[10px] text-gray-400">분류 근거: {it.reason}</div>}
+              <button onClick={() => setExpandedId(expandedId === it.id ? null : it.id)} className="text-[10px] text-blue-600 mt-1">{expandedId === it.id ? "본문 접기 ▲" : "본문 미리보기 보기 ▼"}</button>
+              {expandedId === it.id && <div className="mt-1 p-2 bg-gray-50 dark:bg-gray-900 rounded text-[11px] whitespace-pre-wrap break-words max-h-48 overflow-auto">{it.body || it.rawText}</div>}
+              {it.url && <a href={it.url} target="_blank" rel="noreferrer" className="text-[10px] text-blue-600 underline block mt-1">원본 링크 열기</a>}
             </div>
           </div>
-          <div className="flex gap-1 mt-1 text-[10px]">{["trash","task","info","doc","later"].map(c=>(<button key={c} onClick={()=>setCategory(it.id,c)} className={`px-1.5 py-0.5 rounded ${it.category===c?"bg-black text-white dark:bg-white dark:text-black":"bg-gray-100 dark:bg-gray-700"}`}>{catLabel(c)}</button>))}</div>
+          <div className="flex gap-1 mt-1 text-[10px]">
+            {INBOX_CATS.map(([c, l]) => (
+              <button key={c} onClick={() => setCategory(it.id, c)} className={`px-1.5 py-0.5 rounded ${it.category === c ? "bg-black text-white dark:bg-white dark:text-black" : "bg-gray-100 dark:bg-gray-700"}`}>{l}</button>
+            ))}
+          </div>
         </div>
       ))}
-      {filtered.length===0&&<div className="text-center text-gray-400 text-[11px] py-6">아직 후보가 없어요. Gmail 불러오기 또는 붙여넣기로 시작해 보세요.</div>}
-      <div className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2 text-[10px]"><div className="font-bold">📚 보관함 (정보 / 문서 / 보낸 할 일)</div><div className="text-gray-500">{archive.length}개 · 정보/문서는 여기서 확인해요. 나중에 별도 탭으로 분리해도 데이터는 그대로 이동돼요.</div>{archive.slice(0,10).map(a=>(<div key={a.id} className="border-t dark:border-gray-700 py-1 truncate">{catLabel(a.category)} · {a.translatedTitle||a.taskTitle||a.title} · {a.status}</div>))}</div>
+
+      {filtered.length === 0 && <div className="text-center text-gray-400 text-[11px] py-6">아직 후보가 없어요. 카톡이나 메일을 붙여넣어 시작해 보세요.</div>}
+
+      <div className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2 text-[10px]">
+        <div className="font-bold">📚 보관함 (정보 / 문서 / 보낸 할 일)</div>
+        <div className="text-gray-500">{archive.length}개 · 보낸 할 일과 정보/문서는 여기서 확인해요.</div>
+        {archive.slice(0, 10).map(a => (
+          <div key={a.id} className="border-t dark:border-gray-700 py-1 truncate">{catLabel(a.category)} · {a.taskTitle || a.title} · {a.status}</div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -479,6 +564,7 @@ export default function App() {
   const [showAiInsight, setShowAiInsight] = useState(() => localStorage.getItem("show_ai_insight") === "true"); // 기본 접힌 상태 (false)
   
   const recognitionRef = useRef(null);
+  const lastRefreshRef = useRef(0); // 복귀/포커스 새로고침 쿨다운
 
   // 음성 인식 초기화
   useEffect(() => {
@@ -773,6 +859,26 @@ export default function App() {
   useEffect(() => { if (token) fetchTasks(token); }, [token]);
   useEffect(() => { if (activeTab === "history") fetchCompleted(); }, [activeTab]);
 
+  // 앱 복귀(visibilitychange) · 창 포커스 시 자동 새로고침 — triage-forge에서 방금 보낸 할 일이
+  // 「오늘 풀」에 바로 뜨도록. 중복 호출을 막기 위해 7초 쿨다운, 토큰이 있을 때만.
+  useEffect(() => {
+    const maybeRefresh = () => {
+      if (document.visibilityState !== "visible") return;
+      const useToken = token || localStorage.getItem("todoist_token") || "";
+      if (!useToken) return;
+      const now = Date.now();
+      if (now - lastRefreshRef.current < 7000) return;
+      lastRefreshRef.current = now;
+      fetchTasks(useToken);
+    };
+    document.addEventListener("visibilitychange", maybeRefresh);
+    window.addEventListener("focus", maybeRefresh);
+    return () => {
+      document.removeEventListener("visibilitychange", maybeRefresh);
+      window.removeEventListener("focus", maybeRefresh);
+    };
+  }, [token, tmpToken]);
+
   const getTop3GroupCount = () => {
     const s = new Set();
     (top3Ids || []).forEach(id => { const t = taskMap[id]; if(t) s.add(getRootId(t, taskMap)); });
@@ -816,6 +922,33 @@ export default function App() {
     setTop3Ids(p => (p || []).filter(t => !toRemove.has(t)));
     setFocusTasks(p => (p || []).filter(t => !toRemove.has(t.id)));
     setPoolOrder(p => (p || []).filter(t => !toRemove.has(t)));
+  };
+
+  // ✕ 삭제: 확인 후 Todoist에서 실제로 지운다(기존에는 화면에서만 지워 새로고침하면 되살아났음)
+  const deleteTask = (id) => {
+    const t = taskMap[id];
+    if (!t) { deleteLocal(id); return; }
+    const useToken = token || localStorage.getItem("todoist_token") || "";
+    if (!useToken) { showModal({ message: "Todoist 토큰이 없어 삭제할 수 없어요. ⚙️ 설정에서 토큰을 먼저 등록해 주세요." }); return; }
+    showModal({
+      type: 'confirm',
+      message: `"${t.content}"\n\nTodoist에서도 이 할 일을 지울까요?\n(하위 할 일도 함께 지워지고, 되돌릴 수 없어요)`,
+      onConfirm: async () => {
+        try {
+          const res = await fetch(`${PROXY}/api/v1/tasks/${id}`, { method: "DELETE", headers: { Authorization: `Bearer ${useToken}` } });
+          if (!res.ok) {
+            const txt = await res.text().catch(() => "");
+            showModal({ message: `삭제하지 못했어요 (${res.status}). Todoist에는 그대로 남아 있습니다.\n${(txt || "").slice(0, 120)}` });
+            fetchTasks(useToken); // 서버 상태로 화면 복구
+            return;
+          }
+          deleteLocal(id);
+        } catch (e) {
+          showModal({ message: "삭제 요청이 실패했어요(네트워크). 잠시 후 다시 시도해 주세요." });
+          fetchTasks(useToken); // 서버 상태로 화면 복구
+        }
+      }
+    });
   };
 
   const completeTask = async (id) => {
@@ -944,6 +1077,7 @@ export default function App() {
             <span className={`${dateInfo.labelColor} text-[9px] ml-1`}>{dateInfo.label}</span>
           </div>
           <div className="flex gap-0.5 shrink-0">
+            <button onClick={() => { const useToken = token || localStorage.getItem("todoist_token") || ""; if (!useToken) { showModal({ message: "Todoist 토큰을 먼저 등록해 주세요." }); return; } lastRefreshRef.current = Date.now(); fetchTasks(useToken); }} className="w-5 h-5 rounded-full bg-gray-100 dark:bg-gray-800 text-[9px] transition-colors">↻</button>
             <button onClick={() => setShowToken(!showToken)} className="w-5 h-5 rounded-full bg-gray-100 dark:bg-gray-800 text-[9px] transition-colors">⚙️</button>
             <button onClick={() => setDark(!dark)} className="w-5 h-5 rounded-full bg-gray-100 dark:bg-gray-800 text-[9px] transition-colors">{dark ? '☀️' : '🌙'}</button>
           </div>
@@ -1149,7 +1283,7 @@ export default function App() {
                   <div className="flex flex-col gap-0.5">
                     {poolTasks.map((t, idx) => {
                       const children = getChildren(t.id);
-                      return <SortableItem key={t.id} task={t} isCandidate={idx < 3} hasChildren={children.length > 0} expanded={expandedIds.has(t.id)} childrenList={children} onToggle={pid => setExpandedIds(s => { const n = new Set(s); n.has(pid) ? n.delete(pid) : n.add(pid); return n; })} onMoveTop={moveToTop} onDelete={deleteLocal} onComplete={completeTask} descExpanded={descExpandedIds.has(t.id)} onToggleDesc={tid => setDescExpandedIds(s => { const n = new Set(s); n.has(tid) ? n.delete(tid) : n.add(tid); return n; })} movingId={movingId} setMovingId={setMovingId} onMoveParentConfirm={moveTaskToParent} validParents={validParentsForMove.filter(p => p.id !== t.id)} />
+                      return <SortableItem key={t.id} task={t} isCandidate={idx < 3} hasChildren={children.length > 0} expanded={expandedIds.has(t.id)} childrenList={children} onToggle={pid => setExpandedIds(s => { const n = new Set(s); n.has(pid) ? n.delete(pid) : n.add(pid); return n; })} onMoveTop={moveToTop} onDelete={deleteTask} onComplete={completeTask} descExpanded={descExpandedIds.has(t.id)} onToggleDesc={tid => setDescExpandedIds(s => { const n = new Set(s); n.has(tid) ? n.delete(tid) : n.add(tid); return n; })} movingId={movingId} setMovingId={setMovingId} onMoveParentConfirm={moveTaskToParent} validParents={validParentsForMove.filter(p => p.id !== t.id)} />
                     })}
                   </div>
                 </SortableContext>
@@ -1159,8 +1293,8 @@ export default function App() {
           </div>
         )}
 
-        {/* 수집함 탭 v1.23.0 */}
-        {activeTab === "inbox" && (<InboxTab onToast={(m)=>showModal({message:m})} />)}
+        {/* 수집함 탭 v1.24.0 */}
+        {activeTab === "inbox" && (<InboxTab onToast={(m)=>showModal({message:m})} onSent={()=>{ const useToken = token || localStorage.getItem("todoist_token") || ""; if (useToken) fetchTasks(useToken); }} />)}
 
         {/* 중장기계획 탭 */}
         {activeTab === "longTerm" && (
