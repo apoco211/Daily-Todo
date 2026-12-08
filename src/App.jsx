@@ -5,6 +5,7 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { extractCandidates, aiFallbackMessage } from "./aiParse.js";
 
 // ==========================================
 // [설정] Supabase 및 프록시 기본 정보
@@ -20,7 +21,7 @@ const SUPABASE_HEADERS = {
 };
 
 const PROXY = "https://todoist-proxy.apoco211.workers.dev";
-const VERSION = "v1.24.0";
+const VERSION = "v1.25.0";
 
 // 기기 로컬 기준 YYYY-MM-DD (UTC로 계산하면 아침 9시 이전 날짜가 하루 어긋남)
 const localYMD = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -260,15 +261,39 @@ function FocusDrop({ children, isOver }) {
 
 
 // ==========================================
-// [v1.24.0] 수집함 — 붙여넣기 → 로컬 분류 → 최종 선택만 Todoist
+// [v1.25.0] 수집함 — 붙여넣기 → (AI 추출 | 로컬 분류) → 최종 선택만 Todoist
 // 원칙: (1) 후보 단계에서는 Todoist로 보내지 않음. 사용자가 체크한 것만 전송
-// (2) 원문·후보는 이 기기 localStorage에만 저장
-// (3) 분류는 로컬 규칙(localClassify)만 사용. Gmail·유튜브·AI 분류 호출은 워커에
-//     엔드포인트가 없어(404) 제거했고, 자료 수집은 triage-forge 저장고가 담당한다.
+// (2) 후보는 이 기기 localStorage에만 저장
+// (3) ✨ AI로 할 일 추출을 누를 때만 붙여넣은 텍스트가 Gemini(서버)로 전송되고,
+//     실패하거나 키가 없으면 로컬 규칙(localClassify)으로 폴백한다. 자료 수집은 triage-forge 담당.
 const INBOX_LS_ITEMS = "inbox_items_v1";
 const INBOX_LS_ARCHIVE = "inbox_archive_v1";
 const inboxLoad = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
 const inboxSave = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+
+// [v1.25.0] 캡처 이미지 → Gemini inlineData(base64). 이미지 자체는 저장하지 않고 분석 직후 버린다.
+const AI_IMAGE_MAX = 4;
+const AI_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+const readImageFile = (file) => new Promise((resolve, reject) => {
+  if (!file || !/^image\//.test(file.type || "")) { reject(new Error("이미지 파일만 올릴 수 있어요.")); return; }
+  if (file.size > AI_IMAGE_MAX_BYTES) { reject(new Error("이미지가 너무 커요. 8MB 이하로 올려 주세요.")); return; }
+  const reader = new FileReader();
+  reader.onerror = () => reject(new Error("이미지를 읽지 못했어요."));
+  reader.onload = () => {
+    const dataUrl = String(reader.result || "");
+    const comma = dataUrl.indexOf(",");
+    if (comma === -1) { reject(new Error("이미지를 읽지 못했어요.")); return; }
+    resolve({
+      id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: file.name || "캡처",
+      mimeType: (file.type || dataUrl.slice(5, comma).split(";")[0] || "image/png").toLowerCase(),
+      data: dataUrl.slice(comma + 1),
+      dataUrl,
+      size: file.size || 0
+    });
+  };
+  reader.readAsDataURL(file);
+});
 
 const extractDeadline = (s) => {
   if (!s) return "";
@@ -313,7 +338,7 @@ const localClassify = (source, text) => {
 const INBOX_CATS = [["trash", "🗑️ 버릴 것"], ["task", "✅ 할 일"], ["info", "📚 정보"], ["doc", "📄 문서"], ["later", "⏳ 나중에"]];
 const catLabel = (c) => (INBOX_CATS.find(x => x[0] === c) || [])[1] || "";
 
-function InboxTab({ onToast, onSent }) {
+export function InboxTab({ onToast, onSent, geminiKey = "" }) {
   const [sourceFilter, setSourceFilter] = useState("all");
   const [catFilter, setCatFilter] = useState("all");
   const [items, setItems] = useState(() => inboxLoad(INBOX_LS_ITEMS, []));
@@ -323,13 +348,25 @@ function InboxTab({ onToast, onSent }) {
   const [pasteText, setPasteText] = useState("");
   const [pasteSource, setPasteSource] = useState("kakao");
   const [loading, setLoading] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [images, setImages] = useState([]); // [{id,name,mimeType,data,dataUrl,size}] — 메모리에만 있음
+  const [imgReading, setImgReading] = useState(false);
+  const [listening, setListening] = useState(false);
+  const recogRef = useRef(null);
+  const voiceBaseRef = useRef("");
 
   useEffect(() => inboxSave(INBOX_LS_ITEMS, items), [items]);
   useEffect(() => inboxSave(INBOX_LS_ARCHIVE, archive), [archive]);
 
   const toast = (m) => { if (onToast) onToast(m); else alert(m); };
 
-  const addItems = (rawList) => {
+  // AI가 뽑은 후보는 이미 분류가 끝난 상태라 로컬 규칙(localClassify)을 다시 적용하지 않는다.
+  const addAiItems = (aiItems) => {
+    setItems(p => [...aiItems, ...p]);
+    return aiItems.length;
+  };
+
+  const addItems = (rawList, { silent = false } = {}) => {
     const base = rawList.map((r, i) => {
       const rawText = r.rawText || `${r.title || ""}\n${r.body || ""}`;
       return {
@@ -359,22 +396,133 @@ function InboxTab({ onToast, onSent }) {
       return { ...b, ...c, isImportantAlert: c.priority === "high" };
     });
     setItems(p => [...merged, ...p]);
-    toast(`후보 ${merged.length}개를 만들었어요. 체크한 것만 할 일로 보내요.`);
+    if (!silent) toast(`후보 ${merged.length}개를 만들었어요. 체크한 것만 할 일로 보내요.`);
+    return merged.length;
+  };
+
+  // 붙여넣은 텍스트 → 로컬 규칙 후보 원재료 (AI 실패 시 폴백에도 같은 경로를 쓴다)
+  const buildPasteRawList = (text) => {
+    if (pasteSource === "youtube") {
+      const lines = text.split("\n").map(s => s.trim()).filter(Boolean);
+      return lines.map(l => ({ source: "youtube", title: l, body: l, rawText: l, url: l.startsWith("http") ? l : "" }));
+    }
+    if (pasteSource === "kakao") {
+      const chunks = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+      return chunks.map(c => ({ source: "kakao", title: c.split("\n")[0].slice(0, 60), body: c, rawText: c }));
+    }
+    return [{ source: "email", title: text.split("\n")[0].slice(0, 80), body: text, rawText: text }];
   };
 
   const handlePaste = () => {
     if (!pasteText.trim()) { toast("붙여넣을 내용을 입력해 주세요."); return; }
-    if (pasteSource === "youtube") {
-      const lines = pasteText.split("\n").map(s => s.trim()).filter(Boolean);
-      addItems(lines.map(l => ({ source: "youtube", title: l, body: l, rawText: l, url: l.startsWith("http") ? l : "" })));
-    } else if (pasteSource === "kakao") {
-      const chunks = pasteText.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
-      addItems(chunks.map(c => ({ source: "kakao", title: c.split("\n")[0].slice(0, 60), body: c, rawText: c })));
-    } else {
-      addItems([{ source: "email", title: pasteText.split("\n")[0].slice(0, 80), body: pasteText, rawText: pasteText }]);
-    }
+    addItems(buildPasteRawList(pasteText));
     setPasteText("");
   };
+
+  // ✨ AI로 할 일 추출 — 텍스트(+캡처 이미지)를 Gemini(gemini-2.5-flash)로 보내 할 일만 뽑는다.
+  // 키가 없거나 호출이 실패하면 기존 로컬 규칙 파싱으로 폴백한다.
+  const runExtraction = async (text, imgs) => {
+    if (aiLoading) return;
+    const body = String(text || "").trim();
+    const shots = (imgs || []).filter(i => i && i.data);
+    if (!body && !shots.length) { toast("카톡 대화·메모를 붙여넣거나 캡처 이미지를 올려 주세요."); return; }
+    const key = String(geminiKey || "").trim() || (localStorage.getItem("gemini_api_key") || "");
+    const imageOnly = !body && shots.length > 0;
+    setAiLoading(true);
+    try {
+      const res = await extractCandidates({
+        text: body,
+        images: shots.map(i => ({ mimeType: i.mimeType, data: i.data })),
+        apiKey: key,
+        source: pasteSource,
+        localFallback: () => (body ? buildPasteRawList(body) : [])
+      });
+      if (res.mode === "ai") {
+        if (!res.items.length) {
+          toast("AI가 실행할 할 일을 찾지 못했어요. (인사·잡담만 있는 것 같아요)\n기기 규칙으로 후보를 만들려면 「할 일 후보 만들기」를 눌러 주세요.");
+          return;
+        }
+        addAiItems(res.items);
+        setPasteText("");
+        setImages([]);
+        toast(`AI가 할 일 ${res.items.length}개를 뽑았어요. 내용을 확인·수정하고 체크한 것만 Todoist로 보내요.`);
+        return;
+      }
+      // 붙여넣은 텍스트는 지우지 않음 — 키를 넣고 다시 시도할 수 있게
+      const n = addItems(res.items, { silent: true });
+      toast(aiFallbackMessage(res.error, "local", n, { imageOnly }));
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleAiExtract = () => runExtraction(pasteText, images);
+
+  // 📷 캡처/스크린샷 파일 → 메모리에 올려 두고 분석 시에만 Gemini로 보낸다
+  const addImageFiles = async (fileList) => {
+    const files = Array.from(fileList || []).filter(f => f && f.type && f.type.startsWith("image/"));
+    if (!files.length) { toast("이미지 파일만 올릴 수 있어요. (캡처·스크린샷)"); return; }
+    const room = AI_IMAGE_MAX - images.length;
+    if (room <= 0) { toast(`이미지는 한 번에 ${AI_IMAGE_MAX}장까지 올릴 수 있어요.`); return; }
+    const picked = files.slice(0, room);
+    setImgReading(true);
+    const ok = [];
+    let firstError = "";
+    for (const f of picked) {
+      try { ok.push(await readImageFile(f)); } catch (e) { if (!firstError) firstError = e.message; }
+    }
+    setImgReading(false);
+    if (ok.length) setImages(p => [...p, ...ok]);
+    if (files.length > room) toast(`이미지는 한 번에 ${AI_IMAGE_MAX}장까지예요. ${room}장만 올렸어요.`);
+    else if (firstError) toast(firstError);
+  };
+
+  // 🎤 음성 입력 — Web Speech API(ko-KR). 말이 끝나면 바로 AI 할 일 추출로 이어진다.
+  const startVoice = () => {
+    const SR = typeof window !== "undefined" ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
+    if (!SR) {
+      toast("이 브라우저에서는 음성 입력을 지원하지 않아요.\nChrome·Safari 최신 버전을 쓰거나, 아이폰 키보드의 받아쓰기로 입력해 주세요.");
+      return;
+    }
+    if (listening) { try { recogRef.current?.stop(); } catch {} return; }
+    try {
+      const rec = new SR();
+      rec.lang = "ko-KR";
+      rec.continuous = false;
+      rec.interimResults = true;
+      voiceBaseRef.current = pasteText.trim() ? pasteText.replace(/\s*$/, " ") : "";
+      let finalText = "";
+      rec.onresult = (ev) => {
+        let interim = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const t = ev.results[i][0]?.transcript || "";
+          if (ev.results[i].isFinal) finalText += t + " ";
+          else interim += t;
+        }
+        setPasteText(`${voiceBaseRef.current}${finalText}${interim}`.replace(/\s+$/, " "));
+      };
+      rec.onerror = (ev) => {
+        setListening(false);
+        const code = ev?.error || "";
+        if (code === "not-allowed" || code === "service-not-allowed") toast("마이크 권한이 필요해요. 브라우저 설정에서 마이크를 허용해 주세요.");
+        else if (code && code !== "aborted" && code !== "no-speech") toast(`음성 입력 오류: ${code}`);
+      };
+      rec.onend = () => {
+        setListening(false);
+        const spoken = `${voiceBaseRef.current}${finalText}`.trim();
+        setPasteText(spoken);
+        if (spoken) runExtraction(spoken, images); // 말한 내용 → 바로 AI 할 일 추출
+      };
+      recogRef.current = rec;
+      rec.start();
+      setListening(true);
+    } catch (e) {
+      setListening(false);
+      toast("음성 입력을 시작하지 못했어요. 잠시 뒤 다시 시도해 주세요.");
+    }
+  };
+
+  useEffect(() => () => { try { recogRef.current?.abort?.(); } catch {} }, []);
 
   const filtered = items.filter(x => {
     if (sourceFilter !== "all" && x.source !== sourceFilter) return false;
@@ -396,7 +544,7 @@ function InboxTab({ onToast, onSent }) {
       const content = c.taskTitle || c.title || "(제목 없음)";
       const desc = [
         `[수집함 ${c.source}] ${c.taskDesc || c.snippet || ""}`,
-        `원문: ${(c.rawText || "").slice(0, 500)}`,
+        c.rawText ? `원문: ${c.rawText.slice(0, 500)}` : "",
         c.url ? `링크: ${c.url}` : "",
         c.deadline ? `마감: ${c.deadline}` : ""
       ].filter(Boolean).join("\n");
@@ -435,20 +583,65 @@ function InboxTab({ onToast, onSent }) {
       <div className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2 text-[11px]">
         <div className="font-bold">📥 받은 일 정리함</div>
         <div className="text-gray-500 dark:text-gray-400 text-[10px] mt-0.5">카톡·메일을 붙여넣으면 할 일 후보만 뽑아요. 체크한 것만 Todoist로 보내고, 마감은 오늘로 넣어서 바로 「오늘 풀」에 떠요.</div>
-        <div className="text-gray-400 dark:text-gray-500 text-[10px] mt-1">유튜브·아이디어 자료 수집은 triage-forge 저장고에서 해요. 분류는 이 기기 규칙으로만 돌아가고 원문은 밖으로 나가지 않아요.</div>
+        <div className="text-gray-400 dark:text-gray-500 text-[10px] mt-1">유튜브·아이디어 자료 수집은 triage-forge 저장고에서 해요. 직접 분류는 이 기기 규칙으로 돌아가고, ✨ AI로 할 일 추출을 눌렀을 때만 붙여넣은 텍스트·이미지가 Gemini로 전송돼요. 후보는 이 기기에만 저장돼요.</div>
       </div>
 
-      <div className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2">
-        <div className="flex gap-1 text-[10px]">
+      <div
+        className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2"
+        onDragOver={e => e.preventDefault()}
+        onDrop={e => { e.preventDefault(); addImageFiles(e.dataTransfer?.files); }}
+      >
+        <div className="flex flex-wrap gap-1 text-[10px]">
           <select value={pasteSource} onChange={e => setPasteSource(e.target.value)} className="border rounded px-1 py-1 dark:bg-gray-900 dark:border-gray-600">
             <option value="kakao">💬 카톡 붙여넣기</option>
             <option value="email">📧 이메일 붙여넣기</option>
             <option value="youtube">▶ 유튜브 링크 붙여넣기</option>
           </select>
-          <button onClick={handlePaste} className="px-2 py-1 rounded bg-purple-600 text-white">할 일 후보 만들기</button>
+          <button onClick={handlePaste} disabled={aiLoading} className="px-2 py-1 rounded bg-purple-600 text-white disabled:opacity-50">할 일 후보 만들기</button>
+          <button onClick={handleAiExtract} disabled={aiLoading} className="px-2 py-1 rounded bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-bold disabled:opacity-50">
+            {aiLoading ? "⏳ AI가 읽는 중…" : "✨ AI로 할 일 추출"}
+          </button>
         </div>
-        <textarea value={pasteText} onChange={e => setPasteText(e.target.value)} placeholder={pasteSource === "kakao" ? "카톡에서 필요한 부분만 복사해서 붙여넣으세요. (빈 줄로 대화가 구분돼요)" : pasteSource === "youtube" ? "유튜브 링크를 줄마다 하나씩 붙여넣으세요." : "메일 본문을 붙여넣으세요. 마감일 표현을 찾아 후보로 만들어요."} className="w-full mt-1 border rounded p-2 text-[11px] h-20 resize-none dark:bg-gray-900 dark:border-gray-600 outline-none" />
-        <div className="text-[10px] text-gray-500">원문은 이 기기에만 임시 저장돼요.</div>
+        <textarea
+          value={pasteText}
+          onChange={e => setPasteText(e.target.value)}
+          onPaste={e => {
+            const files = Array.from(e.clipboardData?.files || []);
+            if (files.length) { e.preventDefault(); addImageFiles(files); }
+          }}
+          placeholder={pasteSource === "kakao" ? "카톡에서 필요한 부분만 복사해서 붙여넣으세요. AI는 인사·잡담을 빼고 실제 할 일만 뽑아요." : pasteSource === "youtube" ? "유튜브 링크를 줄마다 하나씩 붙여넣으세요." : "메일 본문을 붙여넣으세요. 마감일 표현을 찾아 후보로 만들어요."}
+          className="w-full mt-1 border rounded p-2 text-[11px] h-20 resize-none dark:bg-gray-900 dark:border-gray-600 outline-none"
+        />
+
+        <div className="flex flex-wrap gap-1 items-center mt-1 text-[10px]">
+          <label className="px-2 py-1 rounded bg-gray-100 dark:bg-gray-700 cursor-pointer font-medium">
+            📷 캡처·이미지 선택
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={e => { addImageFiles(e.target.files); e.target.value = ""; }}
+            />
+          </label>
+          <button onClick={startVoice} disabled={aiLoading} className={`px-2 py-1 rounded font-medium disabled:opacity-50 ${listening ? "bg-red-100 text-red-600 border border-red-200 animate-pulse" : "bg-gray-100 dark:bg-gray-700"}`}>
+            {listening ? "🔴 듣고 있어요… (누르면 멈춤)" : "🎤 음성 입력"}
+          </button>
+          {imgReading && <span className="text-gray-500">이미지 읽는 중…</span>}
+          {!imgReading && <span className="text-gray-400">이미지는 끌어다 놓거나 붙여넣어도 돼요.</span>}
+        </div>
+
+        {images.length > 0 && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {images.map(img => (
+              <div key={img.id} className="relative">
+                <img src={img.dataUrl} alt={img.name} className="w-12 h-12 object-cover rounded border dark:border-gray-600" />
+                <button onClick={() => setImages(p => p.filter(x => x.id !== img.id))} title="이미지 빼기" className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-black text-white text-[8px] leading-none">✕</button>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="text-[10px] text-gray-500 mt-1">원문은 이 기기에만 임시 저장돼요. AI 추출(텍스트·이미지)은 Gemini(gemini-2.5-flash)로 전송되고, 이미지는 분석 직후 버려요.</div>
       </div>
 
       <div className="flex flex-wrap gap-1 text-[10px]">
@@ -477,6 +670,8 @@ function InboxTab({ onToast, onSent }) {
             <div className="flex-1 min-w-0">
               <div className="flex flex-wrap gap-1 items-center text-[10px]">
                 <span>{it.source === "kakao" ? "💬" : it.source === "youtube" ? "▶" : "📧"} {it.source}</span>
+                {it.aiExtracted && <span className="bg-purple-100 text-purple-700 px-1 rounded font-bold">✨ AI</span>}
+                {it.aiImage && <span className="bg-indigo-100 text-indigo-700 px-1 rounded font-bold">📷 캡처</span>}
                 {it.isImportantAlert && <span className="bg-red-100 text-red-700 px-1 rounded font-bold">🚨 중요 · 마감 확인</span>}
                 {it.deadline && <span className="bg-blue-100 text-blue-700 px-1 rounded">마감: {it.deadline}</span>}
               </div>
@@ -556,157 +751,8 @@ export default function App() {
   const showModal = (options) => setModal({ isOpen: true, type: options.type || 'alert', message: options.message, defaultValue: options.defaultValue, onConfirm: (val) => { setModal(p => ({ ...p, isOpen: false })); if(options.onConfirm) options.onConfirm(val); }, onCancel: () => { setModal(p => ({ ...p, isOpen: false })); if(options.onCancel) options.onCancel(); }});
 
   const [geminiKey, setGeminiKey] = useState(() => localStorage.getItem("gemini_api_key") || "");
-  const [myThoughts, setMyThoughts] = useState(() => localStorage.getItem("my_thoughts") || "");
-  const [showThoughts, setShowThoughts] = useState(false);
-  const [isRecording, setIsRecording] = useState(false);
-  const [isAiProcessing, setIsAiProcessing] = useState(false);
-  const [aiInsight, setAiInsight] = useState(() => localStorage.getItem("ai_insight") || "");
-  const [showAiInsight, setShowAiInsight] = useState(() => localStorage.getItem("show_ai_insight") === "true"); // 기본 접힌 상태 (false)
   
-  const recognitionRef = useRef(null);
   const lastRefreshRef = useRef(0); // 복귀/포커스 새로고침 쿨다운
-
-  // 음성 인식 초기화
-  useEffect(() => {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SpeechRecognition) {
-      const recognition = new SpeechRecognition();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = 'ko-KR';
-
-      recognition.onresult = (event) => {
-        let finalTranscript = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          if (event.results[i].isFinal) {
-            finalTranscript += event.results[i][0].transcript + ' ';
-          }
-        }
-        if (finalTranscript) {
-          setMyThoughts(prev => {
-            const updated = prev + (prev && !prev.endsWith(' ') ? ' ' : '') + finalTranscript;
-            localStorage.setItem("my_thoughts", updated);
-            return updated;
-          });
-        }
-      };
-
-      recognition.onerror = (event) => {
-        console.warn("Speech error:", event.error);
-        setIsRecording(false);
-      };
-
-      recognition.onend = () => {
-        setIsRecording(false);
-      };
-
-      recognitionRef.current = recognition;
-    }
-  }, []);
-
-  const toggleRecording = () => {
-    if (!recognitionRef.current) {
-      showModal({ message: "이 브라우저에서는 음성 인식을 지원하지 않습니다.\n(Chrome 또는 Safari 최신버전 권장)" });
-      return;
-    }
-    if (isRecording) {
-      recognitionRef.current.stop();
-      setIsRecording(false);
-    } else {
-      try {
-        recognitionRef.current.start();
-        setIsRecording(true);
-      } catch (e) {
-        setIsRecording(false);
-      }
-    }
-  };
-
-  // AI 우선순위 자동 정렬 로직
-  const handleAiSort = async () => {
-    if (!geminiKey) {
-      showModal({ message: "설정(⚙️)에서 Gemini API Key를 먼저 입력해주세요." });
-      return;
-    }
-    if (!myThoughts.trim()) {
-      showModal({ message: "AI가 맥락을 파악할 수 있도록 평소의 생각이나 고민을 먼저 기록해주세요." });
-      return;
-    }
-    if (!poolTasks || poolTasks.length === 0) {
-      showModal({ message: "정렬할 '오늘 풀'의 할 일이 없습니다." });
-      return;
-    }
-
-    setIsAiProcessing(true);
-    try {
-      const promptText = `
-        다음은 사용자의 최근 일상적인 생각과 고민들입니다.
-        [사용자의 생각]:
-        ${myThoughts}
-
-        다음은 사용자가 오늘 해야 할 업무 목록(JSON)입니다.
-        [할 일 목록]:
-        ${JSON.stringify(poolTasks.map(t => ({ id: t.id, content: t.content })))}
-
-        임무:
-        1. 사용자의 생각을 심리학적으로 분석하여, 현재 가장 시급하거나 가치 있는 할 일의 우선순위를 재평가하세요.
-        2. '오늘 풀'에 있는 할 일들의 ID 배열을 가장 중요한 순서대로 재정렬하여 반환하세요.
-        3. 정렬의 이유가 되는 따뜻하고 객관적인 1줄 인사이트를 반환하세요.
-
-        반드시 아래 JSON 스키마 구조로 응답해야 합니다. 다른 텍스트는 포함하지 마세요.
-      `;
-
-      const payload = {
-        contents: [{ parts: [{ text: promptText }] }],
-        generationConfig: {
-            responseMimeType: "application/json",
-            responseSchema: {
-                type: "OBJECT",
-                properties: {
-                    insight: { type: "STRING" },
-                    sortedIds: { type: "ARRAY", items: { type: "STRING" } }
-                },
-                required: ["insight", "sortedIds"]
-            }
-        }
-      };
-
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${geminiKey}`;
-      const res = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error?.message || "API 통신 오류");
-      }
-
-      const textResult = data.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (textResult) {
-        const parsed = JSON.parse(textResult);
-        
-        if (parsed.sortedIds && Array.isArray(parsed.sortedIds)) {
-          const validSortedIds = parsed.sortedIds.filter(id => poolTasks.some(t => t.id === id));
-          const missingIds = poolTasks.map(t => t.id).filter(id => !validSortedIds.includes(id));
-          
-          setPoolOrder([...validSortedIds, ...missingIds]);
-        }
-        
-        if (parsed.insight) {
-          setAiInsight(parsed.insight);
-          localStorage.setItem("ai_insight", parsed.insight);
-          setShowAiInsight(true);
-          localStorage.setItem("show_ai_insight", "true");
-        }
-      }
-    } catch (error) {
-      showModal({ message: `AI 정렬 중 오류가 발생했습니다.\n${error.message}` });
-    } finally {
-      setIsAiProcessing(false);
-    }
-  };
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
@@ -1114,74 +1160,6 @@ export default function App() {
         {activeTab === "today" && (
           <div className="flex-1 overflow-auto p-1 flex flex-col gap-1.5 pb-10">
             
-            {/* AI 생각/고민 일기장 패널 */}
-            <div className="mx-1 mt-0.5 bg-gradient-to-br from-indigo-50 to-purple-50 dark:from-gray-800 dark:to-indigo-900/30 rounded-lg shadow-sm border border-indigo-100 dark:border-indigo-800 transition-colors">
-              <div 
-                className="px-2 py-1.5 flex justify-between items-center cursor-pointer select-none"
-                onClick={() => setShowThoughts(!showThoughts)}
-              >
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px]">🧠</span>
-                  <span className="text-[10px] font-bold text-indigo-900 dark:text-indigo-200">생각과 고민 (메타인지)</span>
-                  {myThoughts.trim() && !showThoughts && <span className="w-1.5 h-1.5 bg-purple-500 rounded-full animate-pulse"></span>}
-                </div>
-                <span className="text-indigo-500 dark:text-indigo-400 text-[10px]">{showThoughts ? '▲' : '▼'}</span>
-              </div>
-              
-              {showThoughts && (
-                <div className="px-2 pb-2 flex flex-col gap-1.5 animate-in slide-in-from-top-2 fade-in duration-200">
-                  <textarea 
-                    value={myThoughts} 
-                    onChange={e => {
-                      setMyThoughts(e.target.value);
-                      localStorage.setItem("my_thoughts", e.target.value);
-                    }}
-                    placeholder="요즘 어떤 생각을 하고 있나요? 업무를 보며 떠오른 생각, 부담되는 점을 음성이나 글로 자유롭게 남겨주세요." 
-                    className="w-full text-[10px] p-2 bg-white/70 dark:bg-gray-900/70 border border-indigo-200 dark:border-indigo-700/50 rounded resize-none h-20 outline-none focus:border-indigo-400 dark:text-white transition-colors"
-                  />
-                  <div className="flex gap-1 justify-between items-center">
-                    <button 
-                      onClick={toggleRecording} 
-                      className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-bold transition-colors ${isRecording ? 'bg-red-100 text-red-600 border border-red-200 animate-pulse' : 'bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-600'}`}
-                    >
-                      {isRecording ? '🔴 듣고 있어요...' : '🎤 음성으로 기록'}
-                    </button>
-                    <button 
-                      onClick={handleAiSort}
-                      disabled={isAiProcessing}
-                      className={`flex items-center gap-1 px-3 py-1 rounded text-[10px] font-bold text-white transition-colors ${isAiProcessing ? 'bg-indigo-300' : 'bg-indigo-600 hover:bg-indigo-700 shadow-sm'}`}
-                    >
-                      {isAiProcessing ? '⏳ AI 분석 중...' : '✨ AI 우선순위 재정렬'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* AI 피드백 뷰 - 기본 접힌 상태, 헤더 클릭으로 접기/펼치기, 상태 영구 저장 */}
-            {aiInsight && (
-              <div className="mx-1 mt-0.5 bg-yellow-50 dark:bg-amber-900/20 border border-yellow-200 dark:border-amber-700 rounded animate-in fade-in duration-300 overflow-hidden">
-                <div
-                  className="px-1.5 py-1.5 flex justify-between items-center cursor-pointer select-none"
-                  onClick={() => { const next = !showAiInsight; setShowAiInsight(next); localStorage.setItem("show_ai_insight", String(next)); }}
-                >
-                  <div className="flex items-center gap-1">
-                    <span className="text-[10px]">💡</span>
-                    <span className="text-[10px] font-bold text-amber-900 dark:text-amber-200">AI 생각 정리</span>
-                    {!showAiInsight && <span className="text-[9px] text-amber-700 dark:text-amber-300 truncate max-w-[180px]">{aiInsight}</span>}
-                  </div>
-                  <span className="text-amber-700 dark:text-amber-300 text-[10px]">{showAiInsight ? '▲' : '▼'}</span>
-                </div>
-                {showAiInsight && (
-                  <div className="px-1.5 pb-1.5 animate-in slide-in-from-top-2 fade-in duration-200">
-                    <div className="text-[10px] font-medium text-amber-900 dark:text-amber-200 flex gap-1 items-start">
-                      <span className="leading-snug">{aiInsight}</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
             {/* 구글 캘린더 위젯 */}
             {gcalToken && gcalEvents && gcalEvents.length > 0 && (
               <div className="mx-1 mt-0.5 bg-blue-50 dark:bg-blue-900/20 rounded shadow-sm border border-blue-100 dark:border-blue-800 p-1.5 cursor-pointer transition-colors" onClick={() => window.open('https://calendar.google.com/calendar/r/day', '_blank')}>
@@ -1294,7 +1272,7 @@ export default function App() {
         )}
 
         {/* 수집함 탭 v1.24.0 */}
-        {activeTab === "inbox" && (<InboxTab onToast={(m)=>showModal({message:m})} onSent={()=>{ const useToken = token || localStorage.getItem("todoist_token") || ""; if (useToken) fetchTasks(useToken); }} />)}
+        {activeTab === "inbox" && (<InboxTab geminiKey={geminiKey} onToast={(m)=>showModal({message:m})} onSent={()=>{ const useToken = token || localStorage.getItem("todoist_token") || ""; if (useToken) fetchTasks(useToken); }} />)}
 
         {/* 중장기계획 탭 */}
         {activeTab === "longTerm" && (
