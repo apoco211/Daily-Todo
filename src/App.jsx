@@ -21,7 +21,7 @@ const SUPABASE_HEADERS = {
 };
 
 const PROXY = "https://todoist-proxy.apoco211.workers.dev";
-const VERSION = "v1.25.0";
+const VERSION = "v1.25.1";
 
 // 기기 로컬 기준 YYYY-MM-DD (UTC로 계산하면 아침 9시 이전 날짜가 하루 어긋남)
 const localYMD = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -295,6 +295,66 @@ const readImageFile = (file) => new Promise((resolve, reject) => {
   reader.readAsDataURL(file);
 });
 
+// ==========================================
+// [v1.25.1] 📋 클립보드 사진 붙여넣기 — 복사해 둔 스크린샷을 📷 사진 선택과 같은 검증(4장·8MB)으로 첨부한다.
+// navigator.clipboard.read()가 없거나 권한이 거부되거나 이미지가 없으면 같은 안내 문구로 알린다.
+// ==========================================
+export const PASTE_IMAGE_EMPTY_MSG = "클립보드에 복사된 이미지가 없거나 브라우저가 차단했어요. 입력창을 길게 눌러 붙여넣기하거나 사진 선택을 이용해 주세요.";
+
+const imageExt = (type) => {
+  const sub = String(type || "").split("/")[1] || "png";
+  return sub.split("+")[0].split(";")[0].replace(/^jpeg$/, "jpg") || "png";
+};
+
+// Blob → 이름이 붙은 이미지 File (이름이 없으면 목록에 "캡처"로만 보인다)
+export const imageFileFromBlob = (blob, type, idx = 0) => {
+  const mime = String(blob?.type || type || "image/png");
+  const name = `clipboard-${Date.now()}-${idx}.${imageExt(mime)}`;
+  try {
+    return new File([blob], name, { type: mime, lastModified: Date.now() });
+  } catch {
+    try { return Object.assign(blob, { name }); } catch { return blob; }
+  }
+};
+
+// clipboard.read() 결과(ClipboardItem[]) → image/* 파일만
+export const imagesFromClipboardItems = async (items) => {
+  const out = [];
+  for (const item of Array.from(items || [])) {
+    const type = Array.from(item?.types || []).find(t => /^image\//i.test(String(t)));
+    if (!type || typeof item?.getType !== "function") continue;
+    try {
+      const blob = await item.getType(type);
+      if (blob) out.push(imageFileFromBlob(blob, type, out.length));
+    } catch { /* 이 항목만 건너뛴다 */ }
+  }
+  return out;
+};
+
+export const readClipboardImages = async (clipboard) => {
+  const cb = clipboard || (typeof navigator !== "undefined" ? navigator.clipboard : null);
+  if (!cb || typeof cb.read !== "function") return { files: [], reason: "unsupported" };
+  let items;
+  try {
+    items = await cb.read();
+  } catch (e) {
+    return { files: [], reason: String(e?.name || "denied") };
+  }
+  const files = await imagesFromClipboardItems(items);
+  return { files, reason: files.length ? "ok" : "empty" };
+};
+
+// 붙여넣기 이벤트의 clipboardData → image/* 파일만 (글 붙여넣기는 건드리지 않는다)
+export const imageFilesFromDataTransfer = (dt) => {
+  if (!dt) return [];
+  const fromFiles = Array.from(dt.files || []).filter(f => f && /^image\//i.test(String(f.type || "")));
+  if (fromFiles.length) return fromFiles;
+  return Array.from(dt.items || [])
+    .filter(it => it && it.kind === "file" && /^image\//i.test(String(it.type || "")))
+    .map(it => { try { return it.getAsFile(); } catch { return null; } })
+    .filter(Boolean);
+};
+
 const extractDeadline = (s) => {
   if (!s) return "";
   const year = new Date().getFullYear();
@@ -351,6 +411,7 @@ export function InboxTab({ onToast, onSent, geminiKey = "" }) {
   const [aiLoading, setAiLoading] = useState(false);
   const [images, setImages] = useState([]); // [{id,name,mimeType,data,dataUrl,size}] — 메모리에만 있음
   const [imgReading, setImgReading] = useState(false);
+  const [pasteReading, setPasteReading] = useState(false);
   const [listening, setListening] = useState(false);
   const recogRef = useRef(null);
   const voiceBaseRef = useRef("");
@@ -477,6 +538,20 @@ export function InboxTab({ onToast, onSent, geminiKey = "" }) {
     else if (firstError) toast(firstError);
   };
 
+  // 📋 사진 붙여넣기 — 클립보드의 스크린샷을 읽어 📷 사진 선택과 같은 검증(최대 4장·8MB)으로 목록에 넣는다.
+  // 브라우저가 clipboard.read()를 막거나(권한·비보안·미지원) 이미지가 없으면 안내 토스트로 알린다.
+  const handlePasteImage = async () => {
+    if (pasteReading) return;
+    setPasteReading(true);
+    try {
+      const { files } = await readClipboardImages();
+      if (!files.length) { toast(PASTE_IMAGE_EMPTY_MSG); return; }
+      await addImageFiles(files);
+    } finally {
+      setPasteReading(false);
+    }
+  };
+
   // 🎤 음성 입력 — Web Speech API(ko-KR). 말이 끝나면 바로 AI 할 일 추출로 이어진다.
   const startVoice = () => {
     const SR = typeof window !== "undefined" ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
@@ -587,9 +662,17 @@ export function InboxTab({ onToast, onSent, geminiKey = "" }) {
       </div>
 
       <div
-        className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2"
+        className="bg-white dark:bg-gray-800 rounded-lg border dark:border-gray-700 p-2 outline-none focus:border-blue-400"
+        tabIndex={0}
+        aria-label="붙여넣기·이미지 영역"
         onDragOver={e => e.preventDefault()}
         onDrop={e => { e.preventDefault(); addImageFiles(e.dataTransfer?.files); }}
+        onPaste={e => {
+          const files = imageFilesFromDataTransfer(e.clipboardData);
+          if (!files.length) return; // 글은 기본 붙여넣기 동작을 그대로 둔다
+          e.preventDefault();
+          addImageFiles(files);
+        }}
       >
         <div className="flex flex-wrap gap-1 text-[10px]">
           <select value={pasteSource} onChange={e => setPasteSource(e.target.value)} className="border rounded px-1 py-1 dark:bg-gray-900 dark:border-gray-600">
@@ -606,8 +689,11 @@ export function InboxTab({ onToast, onSent, geminiKey = "" }) {
           value={pasteText}
           onChange={e => setPasteText(e.target.value)}
           onPaste={e => {
-            const files = Array.from(e.clipboardData?.files || []);
-            if (files.length) { e.preventDefault(); addImageFiles(files); }
+            const files = imageFilesFromDataTransfer(e.clipboardData);
+            if (!files.length) return;
+            e.preventDefault();
+            e.stopPropagation(); // 영역(onPaste)에서 같은 이미지를 또 붙이지 않도록
+            addImageFiles(files);
           }}
           placeholder={pasteSource === "kakao" ? "카톡에서 필요한 부분만 복사해서 붙여넣으세요. AI는 인사·잡담을 빼고 실제 할 일만 뽑아요." : pasteSource === "youtube" ? "유튜브 링크를 줄마다 하나씩 붙여넣으세요." : "메일 본문을 붙여넣으세요. 마감일 표현을 찾아 후보로 만들어요."}
           className="w-full mt-1 border rounded p-2 text-[11px] h-20 resize-none dark:bg-gray-900 dark:border-gray-600 outline-none"
@@ -624,6 +710,14 @@ export function InboxTab({ onToast, onSent, geminiKey = "" }) {
               onChange={e => { addImageFiles(e.target.files); e.target.value = ""; }}
             />
           </label>
+          <button
+            onClick={handlePasteImage}
+            disabled={aiLoading || imgReading || pasteReading}
+            title="복사한 스크린샷을 바로 첨부"
+            className="px-2 py-1 rounded bg-gray-100 dark:bg-gray-700 font-medium disabled:opacity-50"
+          >
+            {pasteReading ? "📋 붙여넣는 중…" : "📋 사진 붙여넣기"}
+          </button>
           <button onClick={startVoice} disabled={aiLoading} className={`px-2 py-1 rounded font-medium disabled:opacity-50 ${listening ? "bg-red-100 text-red-600 border border-red-200 animate-pulse" : "bg-gray-100 dark:bg-gray-700"}`}>
             {listening ? "🔴 듣고 있어요… (누르면 멈춤)" : "🎤 음성 입력"}
           </button>
@@ -704,6 +798,80 @@ export function InboxTab({ onToast, onSent, geminiKey = "" }) {
   );
 }
 
+
+// ==========================================
+// [v1.25.1] [컴포넌트] 연동 설정 — 토큰·키마다 "어느 서비스의 어떤 용도"인지 굵은 라벨 + 짧은 안내
+// ==========================================
+export function SettingsPanel({
+  tmpToken = "", setTmpToken, onSaveToken,
+  gcalClientId = "", setGcalClientId, onSaveGcalClientId, onGoogleLogin,
+  geminiKey = "", setGeminiKey, onSaveGeminiKey
+}) {
+  const label = "text-[10px] font-bold text-gray-800 dark:text-gray-100 leading-tight";
+  const purpose = "font-semibold text-gray-500 dark:text-gray-400";
+  const hint = "text-[9px] text-gray-500 dark:text-gray-400 leading-snug";
+  const input = "flex-1 px-2 py-1 rounded border text-[10px] dark:border-gray-600 dark:bg-gray-700 dark:text-white outline-none";
+  return (
+    <div className="p-2 bg-gray-50 dark:bg-gray-800 border-b flex flex-col gap-2 transition-colors">
+      <div className="text-[9px] text-gray-500 font-bold ml-1">연동 설정 · 키는 이 기기 브라우저에만 저장돼요</div>
+
+      <div className="flex flex-col gap-0.5">
+        <label htmlFor="set-todoist-token" className={label}>
+          🔑 Todoist API 토큰 <span className={purpose}>(할 일 불러오기·추가·완료 동기화)</span>
+        </label>
+        <div className={hint}>Todoist → 설정 → 연동 → API 토큰을 복사해 붙여넣으세요. 「오늘 풀」·Top3·✓ 완료가 이 토큰으로 움직여요.</div>
+        <div className="flex gap-1">
+          <input
+            id="set-todoist-token"
+            type="password"
+            value={tmpToken}
+            onChange={e => setTmpToken && setTmpToken(e.target.value)}
+            placeholder="예: a1b2c3d4e5f6… (Todoist가 발급한 API 토큰)"
+            className={`${input} focus:border-blue-500`}
+          />
+          <button onClick={onSaveToken} className="bg-black text-white px-2 py-1 rounded text-[10px] font-medium">저장</button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-0.5">
+        <label htmlFor="set-gcal-client-id" className={label}>
+          📅 Google Client ID <span className={purpose}>(구글 캘린더 읽기 전용 로그인)</span>
+        </label>
+        <div className={hint}>Google Cloud Console에서 만든 OAuth 클라이언트 ID를 넣고 「구글로그인」을 누르면 오늘 일정만 읽어와요. (선택)</div>
+        <div className="flex gap-1">
+          <input
+            id="set-gcal-client-id"
+            type="text"
+            value={gcalClientId}
+            onChange={e => setGcalClientId && setGcalClientId(e.target.value)}
+            onBlur={() => onSaveGcalClientId && onSaveGcalClientId()}
+            placeholder="예: 1234567890-abc.apps.googleusercontent.com"
+            className={`${input} focus:border-blue-500`}
+          />
+          <button onClick={onGoogleLogin} className="bg-blue-600 text-white px-2 py-1 rounded text-[10px] font-medium">구글로그인</button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-0.5 mt-1 border-t dark:border-gray-700 pt-2">
+        <label htmlFor="set-gemini-key" className={label}>
+          ✨ Gemini API 키 <span className={purpose}>(카톡·사진·음성 AI 할 일 추출)</span>
+        </label>
+        <div className={hint}>Google AI Studio(aistudio.google.com)에서 발급해요. 수집함의 「✨ AI로 할 일 추출」을 누를 때만 사용돼요. (선택)</div>
+        <div className="flex gap-1">
+          <input
+            id="set-gemini-key"
+            type="password"
+            value={geminiKey}
+            onChange={e => setGeminiKey && setGeminiKey(e.target.value)}
+            placeholder="예: AIza… (Gemini API 키)"
+            className={`${input} focus:border-purple-500`}
+          />
+          <button onClick={onSaveGeminiKey} className="bg-purple-600 text-white px-2 py-1 rounded text-[10px] font-medium">저장</button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 // ==========================================
 // [메인] 앱 컨트롤러
@@ -1130,21 +1298,18 @@ export default function App() {
         </header>
 
         {showToken && (
-          <div className="p-2 bg-gray-50 dark:bg-gray-800 border-b flex flex-col gap-2 transition-colors">
-            <div className="text-[9px] text-gray-500 font-bold ml-1">연동 설정</div>
-            <div className="flex gap-1">
-              <input type="password" value={tmpToken} onChange={e=>setTmpToken(e.target.value)} placeholder="Todoist API 토큰" className="flex-1 px-2 py-1 rounded border text-[10px] dark:border-gray-600 dark:bg-gray-700 dark:text-white outline-none focus:border-blue-500"/>
-              <button onClick={()=>{localStorage.setItem("todoist_token", tmpToken); setToken(tmpToken); setTimeout(()=>fetchTasks(tmpToken),300);}} className="bg-black text-white px-2 py-1 rounded text-[10px] font-medium">저장</button>
-            </div>
-            <div className="flex gap-1">
-              <input type="text" value={gcalClientId} onChange={e=>setGcalClientId(e.target.value)} onBlur={()=>localStorage.setItem("gcal_client_id", gcalClientId)} placeholder="Google Client ID (캘린더용)" className="flex-1 px-2 py-1 rounded border text-[10px] dark:border-gray-600 dark:bg-gray-700 dark:text-white outline-none focus:border-blue-500"/>
-              <button onClick={loginGoogle} className="bg-blue-600 text-white px-2 py-1 rounded text-[10px] font-medium">구글로그인</button>
-            </div>
-            <div className="flex gap-1 mt-1 border-t dark:border-gray-700 pt-2">
-              <input type="password" value={geminiKey} onChange={e=>setGeminiKey(e.target.value)} placeholder="Gemini API Key (AI용)" className="flex-1 px-2 py-1 rounded border text-[10px] dark:border-gray-600 dark:bg-gray-700 dark:text-white outline-none focus:border-purple-500"/>
-              <button onClick={()=>{localStorage.setItem("gemini_api_key", geminiKey); setShowToken(false);}} className="bg-purple-600 text-white px-2 py-1 rounded text-[10px] font-medium">저장</button>
-            </div>
-          </div>
+          <SettingsPanel
+            tmpToken={tmpToken}
+            setTmpToken={setTmpToken}
+            onSaveToken={() => { localStorage.setItem("todoist_token", tmpToken); setToken(tmpToken); setTimeout(()=>fetchTasks(tmpToken),300); }}
+            gcalClientId={gcalClientId}
+            setGcalClientId={setGcalClientId}
+            onSaveGcalClientId={() => localStorage.setItem("gcal_client_id", gcalClientId)}
+            onGoogleLogin={loginGoogle}
+            geminiKey={geminiKey}
+            setGeminiKey={setGeminiKey}
+            onSaveGeminiKey={() => { localStorage.setItem("gemini_api_key", geminiKey); setShowToken(false); }}
+          />
         )}
 
         {/* 탭 메뉴 */}
